@@ -49,8 +49,8 @@ itself. This includes all versions of Docker CE. To enable Tini, just [pass the
 you're currently using an Ubuntu or CentOS image as your base, you can use
 one of those as a drop-in replacement.*
 
-*NOTE: There are Tini packages for Alpine Linux and NixOS. See below for
-installation instructions.*
+*NOTE: There are Tini packages for Alpine Linux, NixOS and openSUSE Tumbleweed.
+See below for installation instructions.*
 
 Add Tini to your container, and make it executable. Then, just invoke Tini
 and pass your program and its arguments as arguments to Tini.
@@ -129,6 +129,15 @@ On Debian (Buster or newer), you can use the following command to install Tini:
     apt-get install tini
 
 Note that this installs `/usr/bin/tini` (and `/usr/bin/tini-static`), not `/tini`.
+
+
+### openSUSE Tumbleweed ###
+
+On openSUSE Tumbleweed, you can use the following command to install Tini:
+
+    zypper install tini
+
+Note that this installs `/usr/sbin/tini`, not `/tini`.
 
 
 ### Arch Linux ###
