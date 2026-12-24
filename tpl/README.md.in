@@ -214,6 +214,41 @@ terminal: The signal is sent to the foreground process group.
 
     docker run --rm --entrypoint tini krallin/ubuntu-tini -g -- sh -c 'sleep 10'
 
+### Protecting memory and environment ###
+
+By default, processes running as the same user as your program can read its
+environment (`/proc/PID/environ`), which often contains secrets, and its memory
+(`/proc/PID/mem`). You can have Tini make itself and its child non-dumpable
+before the child starts running, by either:
+
+  + Passing the `-d` argument to Tini (`tini -d -- ...`)
+  + Setting the environment variable `TINI_NON_DUMPABLE`
+    (e.g. `export TINI_NON_DUMPABLE=`).
+
+If the protection cannot be set up, Tini exits with an error, and your program
+does not run. There are a few things to be aware of:
+
+  + **The protection is lost when the child executes another program.** It is
+    kept across `fork()`, but Linux resets it on `execve()`. If you use an
+    entrypoint script, use Tini in the script's last line as well
+    (`exec tini -s -d -- my-program`). This also applies to scripts that start
+    with `#!/usr/bin/env ...`, and to programs that the child spawns.
+  + Processes with the `CAP_SYS_PTRACE` capability can still read everything.
+    This includes root on the host, and root in `--privileged` containers, but
+    not root in a container that has Docker's default capabilities.
+  + This doesn't hide variables from users who can access the Docker API (e.g.
+    `docker inspect`, or `docker exec`, which starts processes with the same
+    environment).
+  + Your program won't produce core dumps, and debuggers can't attach to it. If
+    it doesn't run as root, it can't open some of its own files in `/proc/self`
+    either (e.g. `/proc/self/environ`).
+  + If the child is a set-user-ID program or has file capabilities, it may not
+    be granted the corresponding privileges.
+  + This is supported on x86-64, i386, and ARM64, and only for programs built for
+    the same architecture as Tini. `ptrace` must be allowed (Docker's default
+    seccomp profile allows it with Linux >= 4.8).
+
+
 ### Parent Death Signal ###
 
 Tini can set its parent death signal, which is the signal Tini should receive
