@@ -4,10 +4,16 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <sys/user.h>
 
 #include <assert.h>
+#include <elf.h>
 #include <errno.h>
 #include <signal.h>
+#include <stdint.h>
 #include <string.h>
 #include <time.h>
 #include <stdio.h>
@@ -91,15 +97,16 @@ static int32_t expect_status[(STATUS_MAX - STATUS_MIN + 1) / 32];
 
 #ifdef PR_SET_CHILD_SUBREAPER
 #define HAS_SUBREAPER 1
-#define OPT_STRING "p:hvwgle:s"
+#define OPT_STRING "p:hvwgdle:s"
 #define SUBREAPER_ENV_VAR "TINI_SUBREAPER"
 #else
 #define HAS_SUBREAPER 0
-#define OPT_STRING "p:hvwgle:"
+#define OPT_STRING "p:hvwgdle:"
 #endif
 
 #define VERBOSITY_ENV_VAR "TINI_VERBOSITY"
 #define KILL_PROCESS_GROUP_GROUP_ENV_VAR "TINI_KILL_PROCESS_GROUP"
+#define NON_DUMPABLE_ENV_VAR "TINI_NON_DUMPABLE"
 
 #define TINI_VERSION_STRING "tini version " TINI_VERSION TINI_GIT
 
@@ -109,6 +116,8 @@ static unsigned int subreaper = 0;
 #endif
 static unsigned int parent_death_signal = 0;
 static unsigned int kill_process_group = 0;
+
+static unsigned int non_dumpable = 0;
 
 static unsigned int warn_on_reap = 0;
 
@@ -178,6 +187,244 @@ int isolate_child(void) {
 	return 0;
 }
 
+/* The kernel resets the dumpable attribute on execve(), so we have to trace the
+ * child, and make it call prctl() once execve() is done.
+ */
+#if defined(__x86_64__) && !defined(__ILP32__)
+#define HAS_NON_DUMPABLE 1
+static const unsigned char syscall_insn[] = { 0x0f, 0x05 };  // syscall
+#define REG_PC(R)      ((R).rip)
+#define REG_RESULT(R)  ((R).rax)
+#define REG_SYSCALL(R) ((R).rax)
+#define REG_ARG1(R)    ((R).rdi)
+#define REG_ARG2(R)    ((R).rsi)
+#define REGS_NATIVE(R) ((R).cs == 0x33)
+#elif defined(__i386__)
+#define HAS_NON_DUMPABLE 1
+static const unsigned char syscall_insn[] = { 0xcd, 0x80 };  // int $0x80
+#define REG_PC(R)      ((R).eip)
+#define REG_RESULT(R)  ((R).eax)
+#define REG_SYSCALL(R) ((R).eax)
+#define REG_ARG1(R)    ((R).ebx)
+#define REG_ARG2(R)    ((R).ecx)
+#define REGS_NATIVE(R) 1
+#elif defined(__aarch64__)
+#define HAS_NON_DUMPABLE 1
+static const unsigned char syscall_insn[] = { 0x01, 0x00, 0x00, 0xd4 };  // svc #0
+#define REG_PC(R)      ((R).pc)
+#define REG_RESULT(R)  ((R).regs[0])
+#define REG_SYSCALL(R) ((R).regs[8])
+#define REG_ARG1(R)    ((R).regs[0])
+#define REG_ARG2(R)    ((R).regs[1])
+#define REGS_NATIVE(R) 1
+#else
+#define HAS_NON_DUMPABLE 0
+#endif
+
+#if HAS_NON_DUMPABLE
+#define STOP_EXEC    (SIGTRAP | (PTRACE_EVENT_EXEC << 8))
+#define STOP_SYSCALL (SIGTRAP | 0x80)
+
+typedef enum { TRACE_OK, TRACE_CHILD_EXITED, TRACE_ERROR } trace_result_t;
+
+/* Signals that arrive before the expected stop are added to deferred_ptr. If the
+ * child exits, we leave it for reap_zombies().
+ */
+static trace_result_t wait_for_stop(const pid_t pid, const int expected, const int resume_request, sigset_t* const deferred_ptr) {
+	siginfo_t info;
+
+	while (1) {
+		if (waitid(P_PID, pid, &info, WEXITED | WSTOPPED | WNOWAIT)) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return TRACE_ERROR;
+		}
+
+		if (info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) {
+			return TRACE_CHILD_EXITED;
+		}
+
+		// The stop might be gone if the child just got killed.
+		info.si_pid = 0;
+		if (waitid(P_PID, pid, &info, WSTOPPED | WNOHANG)) {
+			if (errno == EINTR || errno == ECHILD) {
+				continue;
+			}
+			return TRACE_ERROR;
+		}
+		if (info.si_pid == 0) {
+			continue;
+		}
+
+		if (info.si_status == expected) {
+			return TRACE_OK;
+		}
+
+		sigaddset(deferred_ptr, info.si_status & 0x7f);
+		if (ptrace(resume_request, pid, NULL, NULL) && errno != ESRCH) {
+			return TRACE_ERROR;
+		}
+	}
+}
+
+static trace_result_t resume_until(const pid_t pid, const int request, const int expected, sigset_t* const deferred_ptr) {
+	// ESRCH means the child was killed, which wait_for_stop handles.
+	if (ptrace(request, pid, NULL, NULL) && errno != ESRCH) {
+		return TRACE_ERROR;
+	}
+	return wait_for_stop(pid, expected, request, deferred_ptr);
+}
+
+static trace_result_t inject_non_dumpable(const pid_t pid, sigset_t* const deferred_ptr) {
+	trace_result_t ret;
+	struct user_regs_struct saved_regs, regs;
+	struct iovec iov = { .iov_base = &saved_regs, .iov_len = sizeof saved_regs };
+
+	if (ptrace(PTRACE_GETREGSET, pid, (void*) NT_PRSTATUS, &iov)) {
+		return TRACE_ERROR;
+	}
+	if (iov.iov_len != sizeof saved_regs || !REGS_NATIVE(saved_regs)) {
+		errno = ENOEXEC;
+		return TRACE_ERROR;
+	}
+
+	// Use an aligned address so that we don't write past the end of the page.
+	const uintptr_t addr = REG_PC(saved_regs) & ~((uintptr_t) sizeof(long) - 1);
+
+	errno = 0;
+	const long saved_text = ptrace(PTRACE_PEEKTEXT, pid, (void*) addr, NULL);
+	if (errno == EIO) {
+		// The kernel does this when the child's binary isn't readable.
+		PRINT_DEBUG("Child is already non-dumpable");
+		return TRACE_OK;
+	} else if (errno) {
+		return TRACE_ERROR;
+	}
+
+	long text = saved_text;
+	memcpy(&text, syscall_insn, sizeof syscall_insn);
+	if (ptrace(PTRACE_POKETEXT, pid, (void*) addr, (void*) text)) {
+		return TRACE_ERROR;
+	}
+
+	regs = saved_regs;
+	REG_PC(regs) = addr;
+	REG_SYSCALL(regs) = SYS_prctl;
+	REG_ARG1(regs) = PR_SET_DUMPABLE;
+	REG_ARG2(regs) = 0;
+	iov.iov_base = &regs;
+	if (ptrace(PTRACE_SETREGSET, pid, (void*) NT_PRSTATUS, &iov)) {
+		return TRACE_ERROR;
+	}
+
+	// Restore the code on syscall entry: we might not have access to the child's
+	// memory once it's non-dumpable.
+	if ((ret = resume_until(pid, PTRACE_SYSCALL, STOP_SYSCALL, deferred_ptr)) != TRACE_OK) {
+		return ret;
+	}
+	if (ptrace(PTRACE_POKETEXT, pid, (void*) addr, (void*) saved_text)) {
+		return TRACE_ERROR;
+	}
+
+	if ((ret = resume_until(pid, PTRACE_SYSCALL, STOP_SYSCALL, deferred_ptr)) != TRACE_OK) {
+		return ret;
+	}
+	if (ptrace(PTRACE_GETREGSET, pid, (void*) NT_PRSTATUS, &iov)) {
+		return TRACE_ERROR;
+	}
+	if (REG_RESULT(regs) != 0) {
+		errno = -(int) REG_RESULT(regs);
+		return TRACE_ERROR;
+	}
+
+	iov.iov_base = &saved_regs;
+	if (ptrace(PTRACE_SETREGSET, pid, (void*) NT_PRSTATUS, &iov)) {
+		return TRACE_ERROR;
+	}
+
+	return TRACE_OK;
+}
+
+static trace_result_t trace_child(const pid_t pid) {
+	trace_result_t ret;
+	sigset_t deferred;
+	sigemptyset(&deferred);
+
+	if ((ret = wait_for_stop(pid, SIGSTOP, PTRACE_CONT, &deferred)) != TRACE_OK) {
+		return ret;
+	}
+
+	const long options = PTRACE_O_TRACEEXEC | PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL;
+	if (ptrace(PTRACE_SETOPTIONS, pid, NULL, (void*) options)) {
+		return TRACE_ERROR;
+	}
+
+	// Wait for execve() to return, otherwise it would overwrite our registers.
+	if ((ret = resume_until(pid, PTRACE_CONT, STOP_EXEC, &deferred)) != TRACE_OK) {
+		return ret;
+	}
+	if ((ret = resume_until(pid, PTRACE_SYSCALL, STOP_SYSCALL, &deferred)) != TRACE_OK) {
+		return ret;
+	}
+
+	if ((ret = inject_non_dumpable(pid, &deferred)) != TRACE_OK) {
+		return ret;
+	}
+
+	// Deliver the signals we held back.
+	int signum;
+	for (signum = 1; signum < NSIG; signum++) {
+		if (sigismember(&deferred, signum) == 1 && kill(pid, signum)) {
+			return TRACE_ERROR;
+		}
+	}
+
+	if (ptrace(PTRACE_DETACH, pid, NULL, NULL) && errno != ESRCH) {
+		return TRACE_ERROR;
+	}
+
+	return TRACE_OK;
+}
+#endif
+
+int make_child_non_dumpable(const pid_t pid) {
+#if HAS_NON_DUMPABLE
+	switch (trace_child(pid)) {
+		case TRACE_OK:
+			PRINT_DEBUG("Child is now non-dumpable");
+			return 0;
+		case TRACE_CHILD_EXITED:
+			// The main loop will pick up the exit code.
+			return 0;
+		default:
+			break;
+	}
+
+	// Don't let the child run unprotected.
+	PRINT_FATAL("Failed to make child non-dumpable: %s", strerror(errno));
+	kill(pid, SIGKILL);
+	return 1;
+#else
+	(void) pid;
+	return 1;
+#endif
+}
+
+int make_self_non_dumpable(void) {
+#if HAS_NON_DUMPABLE
+	// Tini has the same environment as its child, so protect it too.
+	if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) {
+		PRINT_FATAL("Failed to make Tini non-dumpable: %s", strerror(errno));
+		return 1;
+	}
+	return 0;
+#else
+	PRINT_FATAL("Making processes non-dumpable is not supported on this architecture");
+	return 1;
+#endif
+}
+
 
 int spawn(const signal_configuration_t* const sigconf_ptr, char* const argv[], int* const child_pid_ptr) {
 	pid_t pid;
@@ -197,6 +444,12 @@ int spawn(const signal_configuration_t* const sigconf_ptr, char* const argv[], i
 
 		// Restore all signal handlers to the way they were before we touched them.
 		if (restore_signals(sigconf_ptr)) {
+			return 1;
+		}
+
+		// Let the parent trace us (see make_child_non_dumpable).
+		if (non_dumpable > 0 && (ptrace(PTRACE_TRACEME, 0, NULL, NULL) || raise(SIGSTOP))) {
+			PRINT_FATAL("Failed to set up tracing to make child non-dumpable: %s", strerror(errno));
 			return 1;
 		}
 
@@ -220,6 +473,9 @@ int spawn(const signal_configuration_t* const sigconf_ptr, char* const argv[], i
 		// Parent
 		PRINT_INFO("Spawned child process '%s' with pid '%i'", argv[0], pid);
 		*child_pid_ptr = pid;
+		if (non_dumpable > 0 && make_child_non_dumpable(pid)) {
+			return 1;
+		}
 		return 0;
 	}
 }
@@ -253,6 +509,7 @@ void print_usage(char* const name, FILE* const file) {
 	fprintf(file, "  -v: Generate more verbose output. Repeat up to 3 times.\n");
 	fprintf(file, "  -w: Print a warning when processes are getting reaped.\n");
 	fprintf(file, "  -g: Send signals to the child's process group.\n");
+	fprintf(file, "  -d: Prevent other processes from reading the memory and environment of Tini and its child.\n");
 	fprintf(file, "  -e EXIT_CODE: Remap EXIT_CODE (from 0 to 255) to 0 (can be repeated).\n");
 	fprintf(file, "  -l: Show license and exit.\n");
 #endif
@@ -265,6 +522,7 @@ void print_usage(char* const name, FILE* const file) {
 #endif
 	fprintf(file, "  %s: Set the verbosity level (default: %d).\n", VERBOSITY_ENV_VAR, DEFAULT_VERBOSITY);
 	fprintf(file, "  %s: Send signals to the child's process group.\n", KILL_PROCESS_GROUP_GROUP_ENV_VAR);
+	fprintf(file, "  %s: Prevent other processes from reading the memory and environment of Tini and its child.\n", NON_DUMPABLE_ENV_VAR);
 
 	fprintf(file, "\n");
 	free(dirc);
@@ -355,6 +613,10 @@ int parse_args(const int argc, char* const argv[], char* (**child_args_ptr_ptr)[
 				kill_process_group++;
 				break;
 
+			case 'd':
+				non_dumpable++;
+				break;
+
 			case 'e':
 				if (add_expect_status(optarg)) {
 					PRINT_FATAL("Not a valid option for -e: %s", optarg);
@@ -408,6 +670,10 @@ int parse_env(void) {
 
 	if (getenv(KILL_PROCESS_GROUP_GROUP_ENV_VAR) != NULL) {
 		kill_process_group++;
+	}
+
+	if (getenv(NON_DUMPABLE_ENV_VAR) != NULL) {
+		non_dumpable++;
 	}
 
 	char* env_verbosity = getenv(VERBOSITY_ENV_VAR);
@@ -627,6 +893,11 @@ int main(int argc, char *argv[]) {
 
 	/* Parse environment */
 	if (parse_env()) {
+		return 1;
+	}
+
+	/* If requested, prevent other processes from inspecting us */
+	if (non_dumpable > 0 && make_self_non_dumpable()) {
 		return 1;
 	}
 

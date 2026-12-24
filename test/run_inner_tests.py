@@ -9,6 +9,7 @@ import psutil
 import bitmap
 import re
 import itertools
+import platform
 import tempfile
 
 DEVNULL = open(os.devnull, "wb")
@@ -179,6 +180,39 @@ def main():
     busy_wait(lambda: len(psutil.Process(p.pid).children(recursive=True)) == 2, 10)
     p.send_signal(signal.SIGUSR1)
     busy_wait(lambda: p.poll() is not None, 10)
+
+    # Run the non-dumpable test. Don't rely on the shebang here: env would reset the attribute.
+    if platform.machine() in ("x86_64", "aarch64"):
+        dumpable_test = [sys.executable, os.path.join(src, "test", "dumpable", "test.py")]
+        dumpable_env = dict(os.environ, TINI_NON_DUMPABLE="")
+        dumpable_tests = [
+            ([tini], dict(os.environ), "child=1 parent=1"),
+            ([tini], dumpable_env, "child=0 parent=0"),
+        ]
+        if not args_disabled:
+            dumpable_tests.append(
+                ([tini, "-d"], dict(os.environ), "child=0 parent=0")
+            )
+
+        for target, env, expected in dumpable_tests:
+            print("Running non-dumpable test (expecting {0})".format(expected))
+            p = subprocess.Popen(
+                target + dumpable_test,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                universal_newlines=True,
+            )
+            out, err = p.communicate()
+            assert p.returncode == 7, "Unexpected exit code: %s\nERR: %s" % (
+                p.returncode,
+                err,
+            )
+            assert out.strip() == expected, "Expected %s, got: %s" % (expected, out)
+
+        for command, expected in [("/does/not/exist", 127), ("/etc", 126)]:
+            ret = subprocess.call([tini, command], env=dumpable_env, stderr=DEVNULL)
+            assert ret == expected, "Expected exit code %s, got %s" % (expected, ret)
 
     # Run failing test. Force verbosity to 1 so we see the subreaper warning
     # regardless of whether MINIMAL is set.
